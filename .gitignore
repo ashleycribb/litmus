@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+results*.json
+corpus*.json
+*-suggested.jsonl
+token-ledger.jsonl
+escalation-queue.json
+pipeline-smoke*/
+*.pdf
+.env
+*.bak
