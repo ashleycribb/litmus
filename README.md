@@ -32,8 +32,8 @@ Five stages, in order:
    `artifactIdentifier`. Each paper is fingerprinted (abstract SHA-256).
 2. **Store**: the corpus is compiled into S3A once, at the end.
 3. **Judge**: Decisions API on abstract only — ~1,700 input tokens/paper,
-   0 output. Papers already judged with the same abstract hash are skipped,
-   never re-judged.
+   0 output. The registry is checked first: a paper already judged is a
+   hit and spends zero judge calls.
 4. **Escalate**: band papers (any gap `P(yes)` in [0.3, 0.6], or any gap
    confidence < 0.6) get a metadata rung — OpenAlex metadata re-judges the
    gap questions only (metadata helps gaps, hurts method/population, so
@@ -41,18 +41,54 @@ Five stages, in order:
    escalation queue with its full-text route (OpenAlex PDF, or the PMC
    article page when OpenAlex has no PDF) for full-text / paperlab
    verification.
-5. **Register**: every judged paper is recorded as a suggestion in a
-   ledger — `decisions-suggested.jsonl`, with the abstract hash, the
-   answers, and the token ledger. Suggestions are never sealed; a human
-   gate seals. A sealed record is reusable: when the same paper comes up
-   in another query, the stored record adds it to the list with no
-   re-judging and no new tokens.
+5. **Register**: every judged paper enters the judged-paper registry
+   (`registry.py`, `registry.jsonl` in the output dir) as a suggestion,
+   and is appended to `decisions-suggested.jsonl` for compatibility.
+   Suggestions are never sealed; a human gate seals (`--seal --human`).
 
 Measured on a 5-paper smoke test (Dec 10, 2026): 9,356 input tokens total,
 0 output, 1 of 5 escalated. The metadata rung reproduced a full-text
 verdict on the escalated paper (attribution 0.85, hallucination 0.73)
 while trust stayed borderline (0.52), so it stayed queued — the pipeline
 working as designed.
+
+## The registry (`registry.py`)
+
+The judged-paper ledger that makes judging pay once. When a paper comes
+up again — another query, another run — identity is resolved first
+(normalized DOI → PMID → abstract SHA-256 → normalized title), so a
+paper judged under a DOI is found when it reappears as `pubmed:<id>`,
+not judged twice. Identifiers pointing at different records are a
+flagged conflict, never silently merged.
+
+- **Trust rule**: only sealed records are authority. Suggestions come
+  back visible but flagged `authority=False`. Re-judging a sealed
+  record demotes it — the new answers have not passed the human gate.
+- **Staleness is per question**: each question is hashed over its id,
+  type, instructions, and criteria. When the map changes, only changed
+  or added questions are re-judged; unchanged answers are kept,
+  removed questions dropped with a note.
+- **Storage**: append-only JSONL behind a small load/append interface,
+  per-vault by construction; an S3A Tile 12 store can replace the file
+  later. Scores are exposed as stored — no ranking policy in the ledger.
+
+Design note: `docs/registry.md`. Tests: `python3 -m unittest
+test_registry` (stubbed judge, no API spend — a registry hit is proven
+to spend zero judge calls).
+
+## The cost ledger (`cost_ledger.py`)
+
+Governance and observability for token spend, after the AWS Agent
+Tokenomics pillars. `--token-budget N` sets a run ceiling and
+`--per-call-token-ceiling N` a single-call ceiling; both are checked
+in the loop before each judge call, and a trip stops the run cleanly
+naming the limit — no call skips the check, nothing is reconciled
+after the bill. At the end of a run the token ledger is summarized
+as median/mean/p90 input tokens, overall and per stage, with
+measured (API-reported) and estimated (local fallback) counts kept
+separate, so cost numbers come from the pipeline itself. Tokens are
+the durable record; dollars are computed only when a rate is passed
+in, never baked in. Tests: `python3 -m unittest test_cost_ledger`.
 
 ## Probes
 
