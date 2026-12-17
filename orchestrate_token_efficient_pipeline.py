@@ -33,8 +33,13 @@ Rules baked in (from the inventory + 3Pass philosophy):
   - Method/population are judged on the ABSTRACT ONLY. The metadata pilot
     showed metadata helps the gap questions but hurts classification
     (method `other` 11 -> 13, broke two v4 agreements).
-  - Nothing is recomputed: a paper already in decisions-suggested.jsonl
-    with the same abstract SHA-256 is skipped unless --force.
+  - Nothing is recomputed: the judged-paper registry (registry.py,
+    registry.jsonl in --out-dir) resolves identity first (DOI, PMID,
+    abstract SHA-256, normalized title), so a paper judged under one
+    identifier is found under another. A fresh registry hit is skipped
+    with zero judge calls; a stale hit (question map changed) re-judges
+    only the changed/added questions. --force re-judges everything.
+    Only sealed records are authority; suggestions are flagged.
   - Default mode is --dry-run: it prints the exact commands it would run
     and writes nothing except the plan. Pass --run to actually execute.
 
@@ -62,6 +67,14 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from run_decisions import HELPER, MODEL, QUESTIONS, call_decisions  # noqa: E402  (v4 map, same folder)
+from registry import Registry, RegistryConflict  # noqa: E402  (judged-paper ledger, same folder)
+from cost_ledger import (  # noqa: E402  (median/mean/p90 summary + pre-call budget guard)
+    BudgetExceeded,
+    BudgetGuard,
+    format_summary,
+    read_ledger,
+    summarize,
+)
 
 
 def call_decisions_subset(paper_text, questions):
@@ -225,7 +238,7 @@ def needs_escalation(answers):
     return False, None
 
 
-def main():
+def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--papers-json", required=True,
                     help="JSON {key: {title, doi, abstract}} e.g. slice-100.json")
@@ -238,13 +251,30 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="plan only (the default); explicit form of not passing --run")
     ap.add_argument("--force", action="store_true",
-                    help="re-judge papers already in decisions-suggested.jsonl")
+                    help="re-judge papers already in the registry")
+    ap.add_argument("--registry", default=None,
+                    help="registry JSONL path (default: <out-dir>/registry.jsonl)")
     ap.add_argument("--seal", action="store_true",
                     help="seal suggestions (requires --human; the human gate)")
     ap.add_argument("--human", default=None, help="name of the human sealing")
-    args = ap.parse_args()
+    ap.add_argument("--token-budget", type=int, default=None,
+                    help="run ceiling on input tokens, checked before each "
+                         "judge call; a trip stops the run cleanly")
+    ap.add_argument("--per-call-token-ceiling", type=int, default=None,
+                    help="ceiling on estimated input tokens for any single "
+                         "judge call, checked before the call")
+    args = ap.parse_args(argv)
 
     dry_run = not args.run
+    # Injectable judge for tests: judge(text, questions) -> API response.
+    # Defaults are the real Decisions API calls; tests stub these so a
+    # registry hit can be proven to spend zero judge calls.
+    if judge is None:
+        judge = lambda text, questions: call_decisions(text)  # noqa: E731
+    if judge_subset is None:
+        judge_subset = call_decisions_subset
+    if meta_fetcher is None:
+        meta_fetcher = fetch_openalex_meta
     if args.seal and not args.human:
         ap.error("--seal requires --human \"<name>\" — the human gate seals, never the script")
 
@@ -256,14 +286,28 @@ def main():
     papers = json.load(open(args.papers_json))
     keys = sorted(papers)[: args.limit] if args.limit else sorted(papers)
 
-    done = {}
-    if os.path.exists(suggested_path) and not args.force:
-        for line in open(suggested_path):
-            try:
-                r = json.loads(line)
-                done[r["key"]] = r.get("abstract_sha256")
-            except Exception:
-                continue
+    registry_path = args.registry or os.path.join(args.out_dir, "registry.jsonl")
+    registry = Registry(registry_path, questions=QUESTIONS, persist=not dry_run)
+    if len(registry) == 0:
+        # Pre-registry runs left decisions-suggested/sealed.jsonl behind.
+        # Fold them in once so the old skip rule becomes a registry hit
+        # instead of a re-judge. Sealed legacy records keep authority.
+        for legacy_path, legacy_sealed in (
+                (suggested_path, False),
+                (os.path.join(args.out_dir, "decisions-sealed.jsonl"), True)):
+            if os.path.exists(legacy_path):
+                legacy = []
+                for line in open(legacy_path):
+                    try:
+                        legacy.append(json.loads(line))
+                    except Exception:
+                        continue
+                if legacy:
+                    got = registry.import_legacy(legacy, sealed=legacy_sealed)
+                    print(f"registry: imported {got['imported']} legacy records "
+                          f"from {os.path.basename(legacy_path)}"
+                          + (f" ({got['skipped_conflicts']} conflicts skipped)"
+                             if got["skipped_conflicts"] else ""))
 
     repos = {
         "grobid-agent": repo_path("GROBID_AGENT_REPO", "grobid-agent"),
@@ -291,56 +335,125 @@ def main():
                   "3Pass per-DOI intake is the fallback — see per-paper stage below")
 
     # --- Stages 2-5: per paper ---
-    queue, n_judged, n_skipped, n_band = [], 0, 0, 0
+    queue = []
+    n_judged = n_skipped = n_band = n_hits = n_conflicts = n_stale = 0
+    # Governance (AWS Tokenomics lesson, Dec 14): ceilings are checked
+    # in the loop, before each judge call — no call skips the check,
+    # and a trip stops the run cleanly naming the limit.
+    guard = BudgetGuard(run_ceiling=args.token_budget,
+                        per_call_ceiling=args.per_call_token_ceiling)
+    budget_stop = None
     for key in keys:
-        p = papers[key]
+        p = dict(papers[key])
+        p.setdefault("key", key)
         abstract = (p.get("abstract") or "").strip()
+        doi = (p.get("doi") or "").strip()
+
+        # Registry first: identity resolution before any token is spent.
+        # A fresh hit skips judging entirely; a stale hit re-judges only
+        # the changed/added questions; a conflict is flagged and skipped,
+        # never silently merged and never judged over.
+        look = registry.lookup(p, questions=QUESTIONS)
+        if look["status"] == "conflict":
+            print(f"{key}: registry CONFLICT — identifiers resolve to "
+                  f"{len(look['conflicts'])} records "
+                  f"({', '.join(look['matched_identifiers'])}); "
+                  "skipped, human decides")
+            n_conflicts += 1
+            continue
+        existing = look["record"] if look["status"] == "hit" else None
+        stale = look["stale"] or {"changed": [], "added": [], "removed": []}
+        to_judge = sorted(set(stale["changed"]) | set(stale["added"]))
+        if existing is not None and not args.force and not to_judge \
+                and not stale["removed"] and not look["abstract_changed"]:
+            print(f"{key}: registry hit via {look['matched_by']} "
+                  f"({'sealed, authority' if look['authority'] else 'suggestion, NOT authority'})"
+                  " — skipped, zero judge calls")
+            n_hits += 1
+            n_skipped += 1
+            continue
         if not abstract:
             print(f"{key}: no abstract — skipped (OpenAlex fetch is a separate step; "
                   "see fetch_remaining_abstracts.py)")
             continue
         digest = sha256_text(abstract)
-        if done.get(key) == digest:
-            print(f"{key}: already judged (same abstract SHA-256) — skipped")
-            n_skipped += 1
-            continue
+        if existing is not None and not args.force \
+                and not look["abstract_changed"]:
+            # Stale hit: partial re-judge. Removed-only staleness needs
+            # no judge call at all — register() drops them with a note.
+            questions_to_judge = {q: QUESTIONS[q] for q in to_judge}
+            n_stale += 1
+        else:
+            questions_to_judge = QUESTIONS
 
         # Stage 2 (store): 3Pass intake by DOI, when the repo is present.
-        doi = (p.get("doi") or "").strip()
         if repos["3Pass"] and doi and not dry_run:
             run_cmd([sys.executable, "scripts/run_pass2.py", "--doi", doi],
                     cwd=repos["3Pass"], dry_run=False)
 
-        # Stage 3 (judge): abstract-only full v4 map. Output tokens = 0.
-        # Token count includes the question map itself — the API bills the
-        # questions as input too (~1,500 tokens for the 11-question map).
+        # Stage 3 (judge): abstract-only. Full map for a new paper, only
+        # the stale subset for a registry hit. Output tokens = 0.
+        # Token count includes the questions themselves — the API bills
+        # them as input too (~1,500 tokens for the 11-question map).
         text = f"Title: {p.get('title', '')}\nAbstract: {abstract}"
-        n_in, est = count_tokens(text + json.dumps(QUESTIONS))
+        n_in, est = count_tokens(text + json.dumps(questions_to_judge))
         if dry_run:
-            print(f"{key}: WOULD judge abstract-only (~{n_in} input tokens, 0 output)")
+            what = (f"{len(questions_to_judge)} stale questions"
+                    if existing is not None and not args.force
+                    else "abstract-only full map")
+            print(f"{key}: WOULD judge {what} (~{n_in} input tokens, 0 output)")
+            try:
+                guard.check(n_in, stage="judge-abstract-only", key=key)
+                guard.record(n_in)
+            except BudgetExceeded as e:
+                print(f"budget: dry-run projection trips the {e.limit} "
+                      f"ceiling here — {e}")
+                budget_stop = str(e)
+                break
             continue
-        try:
-            resp = call_decisions(text)
-        except Exception as e:
-            print(f"{key}: judge FAILED: {e}")
-            continue
-        usage = resp.get("usage", {}) or {}
-        # The API reports total_tokens: that number is measured, so the
-        # ledger flag is False even when tiktoken is absent locally. Only
-        # the local fallback count is an estimate.
-        measured = "total_tokens" in usage
-        log_tokens(ledger_path, "judge-abstract-only", key,
-                   usage.get("total_tokens", n_in), 0, est and not measured)
-        answers = resp.get("answers", {})
-        n_judged += 1
+        if questions_to_judge:
+            try:
+                guard.check(n_in, stage="judge-abstract-only", key=key)
+            except BudgetExceeded as e:
+                print(f"{key}: BUDGET STOP — {e}; run stops cleanly, "
+                      "nothing judged past this point")
+                budget_stop = str(e)
+                break
+        answers = dict((existing or {}).get("answers") or {})
+        usage = (existing or {}).get("usage") or {}
+        if questions_to_judge:
+            try:
+                if len(questions_to_judge) == len(QUESTIONS):
+                    resp = judge(text, questions_to_judge)
+                else:
+                    resp = judge_subset(text, questions_to_judge)
+            except Exception as e:
+                print(f"{key}: judge FAILED: {e}")
+                continue
+            usage = resp.get("usage", {}) or {}
+            # The API reports total_tokens: that number is measured, so the
+            # ledger flag is False even when tiktoken is absent locally. Only
+            # the local fallback count is an estimate.
+            measured = "total_tokens" in usage
+            log_tokens(ledger_path, "judge-abstract-only", key,
+                       usage.get("total_tokens", n_in), 0, est and not measured)
+            guard.record(usage.get("total_tokens", n_in))
+            for qid, answer in (resp.get("answers") or {}).items():
+                if qid in questions_to_judge:
+                    answers[qid] = answer
+            n_judged += 1
 
-        # Stage 4 rung 1 (escalate, metadata only): band/low-confidence gaps.
+        # Stage 4 rung 1 (escalate, metadata only): band/low-confidence
+        # gaps — but only spend the metadata rung when a gap answer was
+        # actually (re)judged this run. A stale non-gap re-judge keeps
+        # the stored escalation state without new spend.
         escalate, why = needs_escalation(answers)
-        fulltext_url = None
-        fulltext_source = None
-        if escalate:
+        fulltext_url = (existing or {}).get("fulltext_url")
+        fulltext_source = (existing or {}).get("fulltext_source")
+        gap_judged = any(g in questions_to_judge for g in GAP_QUESTIONS)
+        if escalate and gap_judged:
             n_band += 1
-            meta = fetch_openalex_meta(doi, dry_run=False)
+            meta = meta_fetcher(doi, dry_run=False)
             block, fulltext_url, fulltext_source = (
                 meta_block(meta) if meta else ("", None, None)
             )
@@ -349,29 +462,44 @@ def main():
                 body_text = text + "\n\nOpenAlex metadata:\n" + block
                 n2, est2 = count_tokens(body_text + json.dumps(gap_only))
                 try:
-                    resp2 = call_decisions_subset(body_text, gap_only)
+                    guard.check(n2, stage="judge-metadata-rung", key=key)
+                    resp2 = judge_subset(body_text, gap_only)
                     usage2 = resp2.get("usage", {}) or {}
                     measured2 = "total_tokens" in usage2
                     log_tokens(ledger_path, "judge-metadata-rung", key,
                                usage2.get("total_tokens", n2), 0, est2 and not measured2)
+                    guard.record(usage2.get("total_tokens", n2))
                     # Metadata re-judge replaces ONLY the gap answers (pilot finding:
                     # metadata helps gaps, hurts method/population — those stay abstract-only).
                     for g in GAP_QUESTIONS:
                         if g in (resp2.get("answers") or {}):
                             answers[g] = resp2["answers"][g]
+                except BudgetExceeded as e:
+                    print(f"{key}: BUDGET STOP at metadata rung — {e}; "
+                          "keeping abstract-only gaps, no further judge calls")
+                    budget_stop = str(e)
                 except Exception as e:
                     print(f"{key}: metadata re-judge FAILED ({e}) — keeping abstract-only gaps")
             escalate, why = needs_escalation(answers)
+        elif escalate:
+            n_band += 1
 
         # Stage 4 rung 2 (escalate, full text): still band -> queue, do not auto-read.
-        record = {
-            "key": key, "title": p.get("title"), "doi": doi,
-            "abstract_sha256": digest, "answers": answers,
-            "usage": usage, "escalated": escalate,
-            "escalation_reason": why, "fulltext_url": fulltext_url,
-            "fulltext_source": fulltext_source,
-            "status": "suggested — NOT sealed (human gate required)",
-        }
+        # Register first (the ledger is the record), then append the same
+        # record to decisions-suggested.jsonl for output compatibility.
+        try:
+            record = registry.register(
+                {**p, "key": key, "doi": doi, "abstract_sha256": digest},
+                answers=answers, questions=QUESTIONS,
+                extra={"usage": usage, "escalated": escalate,
+                       "escalation_reason": why,
+                       "fulltext_url": fulltext_url,
+                       "fulltext_source": fulltext_source},
+            )
+        except RegistryConflict as e:
+            print(f"{key}: registry CONFLICT on register — {e}; skipped")
+            n_conflicts += 1
+            continue
         with open(suggested_path, "a") as f:
             f.write(json.dumps(record) + "\n")
         if escalate:
@@ -396,24 +524,46 @@ def main():
         print("stage 2 (store, dry-run): WOULD run "
               "`python scripts/compile_s3a.py --round-trip` in 3Pass")
 
-    # Sealing: human gate only, explicit, recorded.
+    # Sealing: human gate only, explicit, recorded. Promotes registry
+    # records to authority; decisions-sealed.jsonl is written fresh from
+    # the sealed records for this run's papers (no duplicate appends).
+    n_sealed = 0
     if args.seal and not dry_run:
         sealed_path = os.path.join(args.out_dir, "decisions-sealed.jsonl")
-        n_sealed = 0
-        for line in open(suggested_path):
-            r = json.loads(line)
-            r["sealed_by"] = args.human
-            r["status"] = "sealed by human gate"
-            with open(sealed_path, "a") as f:
-                f.write(json.dumps(r) + "\n")
-            n_sealed += 1
-        print(f"sealed {n_sealed} suggestion records as {args.human} -> {sealed_path}")
+        sealed_records = []
+        for key in keys:
+            p = dict(papers[key])
+            p.setdefault("key", key)
+            try:
+                sealed_records.append(registry.seal(p, args.human))
+            except (KeyError, RegistryConflict) as e:
+                print(f"{key}: seal skipped — {e}")
+        with open(sealed_path, "w") as f:
+            for record in sealed_records:
+                f.write(json.dumps(record) + "\n")
+        n_sealed = len(sealed_records)
+        print(f"sealed {n_sealed} registry records as {args.human} -> {sealed_path}")
+
+    # Observability: median/mean/p90 from the ledger itself, so the
+    # token-use numbers are pipeline output, not hand arithmetic.
+    cost_summary = summarize(read_ledger(ledger_path)) if not dry_run else None
+    if cost_summary and cost_summary["overall"]["n"]:
+        print(format_summary(cost_summary))
+    if budget_stop:
+        print(f"budget stop: {budget_stop} | spent this run: "
+              f"{guard.spent:,} input tokens over {guard.calls} calls")
 
     print(f"done: judged={n_judged} skipped={n_skipped} band={n_band} "
-          f"queue={len(queue)} | suggestions -> {suggested_path} | "
+          f"queue={len(queue)} registry_hits={n_hits} stale={n_stale} "
+          f"conflicts={n_conflicts} sealed={n_sealed} | "
+          f"registry -> {registry_path} | suggestions -> {suggested_path} | "
           f"token ledger -> {ledger_path}")
     if dry_run:
         print("dry-run only: nothing was judged, fetched, or sealed. Re-run with --run.")
+    return {"judged": n_judged, "skipped": n_skipped, "band": n_band,
+            "queue": len(queue), "registry_hits": n_hits,
+            "stale": n_stale, "conflicts": n_conflicts, "sealed": n_sealed,
+            "budget_stop": budget_stop, "cost_summary": cost_summary}
 
 
 if __name__ == "__main__":
