@@ -57,7 +57,9 @@ the full map — stored answers were judged on other words.
 Only sealed records are authority. Lookup and query return an
 `authority` flag computed from the record's sealed state; suggestions
 are visible but flagged `authority=False`. Sealing requires a named
-human (`registry.seal(paper, human)`, orchestrator `--seal --human`).
+human (`registry.seal(paper, human, expected_revision=revision)`,
+orchestrator `--seal --human "Reviewer" --reviewed-revision <id>`). Obtain
+the ID from the reviewed suggestion’s `review_revision`.
 
 Re-judging a sealed record — stale subset or full — demotes it back to
 a suggestion with a note naming who sealed it before. The new answers
@@ -84,9 +86,10 @@ is not freshness.
   `decisions-suggested.jsonl` with the pre-registry fields preserved
   (`key/title/doi/abstract_sha256/answers/status`, plus registry
   fields). Hit runs append nothing — no duplicates.
-- `--seal --human` promotes this run's records in the registry and
-  writes `decisions-sealed.jsonl` fresh from them (the old behavior
-  appended duplicates on every seal run).
+- `--seal --human --reviewed-revision` promotes only matching, current
+  judgments reached by this run and rebuilds `decisions-sealed.jsonl`.
+  Repeat the revision option for multiple approvals. Skipped or stale
+  judgments are not exported; their prior snapshots remain in the ledger.
 - Pre-registry output dirs migrate once: if the registry is empty,
   `decisions-suggested.jsonl` and `decisions-sealed.jsonl` are folded
   in (sealed legacy records keep authority). Legacy records carry no
