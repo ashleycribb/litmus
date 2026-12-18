@@ -349,6 +349,16 @@ def _is_sealed(record):
         record.get("status", "")).lower()
 
 
+def review_revision(record):
+    """Content ID for the evidence and answers a human actually reviews."""
+    payload = {key: record.get(key) for key in (
+        "registry_id", "title", "abstract_sha256", "question_map", "answers",
+        "fulltext_url", "fulltext_source",
+    )}
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _with_authority(record):
     """A copy of the record with the computed authority flag attached."""
     if record is None:
@@ -356,6 +366,7 @@ def _with_authority(record):
     out = copy.deepcopy(record)
     out["sealed"] = _is_sealed(record)
     out["authority"] = out["sealed"]
+    out["review_revision"] = review_revision(out)
     return out
 
 
@@ -530,6 +541,7 @@ class Registry:
         if look["status"] == "hit":
             record = copy.deepcopy(look["record"])
             record.pop("authority", None)
+            record.pop("review_revision", None)
             old_ident = fingerprint(record)
             for kind in IDENTITY_ORDER:
                 if ident.get(kind) and old_ident.get(kind) \
@@ -545,7 +557,7 @@ class Registry:
             merged_ident = ident
 
         was_sealed = _is_sealed(record)
-        answers_changed = record.get("answers") != answers
+        previous_revision = review_revision(record) if was_sealed else None
         record.update({
             "key": paper.get("key") or record.get("key"),
             "title": paper.get("title") or record.get("title"),
@@ -577,12 +589,12 @@ class Registry:
             record["sealed"] = True
             record["sealed_by"] = sealed_by or record.get("sealed_by")
             record["status"] = SEALED_STATUS
-        elif was_sealed and answers_changed:
+        elif was_sealed and previous_revision != review_revision(record):
             record["sealed"] = False
             if record.get("sealed_by"):
                 notes.append(
                     f"demoted from sealed (was sealed by "
-                    f"{record['sealed_by']}): answers changed, "
+                    f"{record['sealed_by']}): judgment revision changed, "
                     "human gate required again")
             record["sealed_by"] = None
             record["status"] = SUGGESTED_STATUS
@@ -603,8 +615,8 @@ class Registry:
         record["notes"] = existing_notes
         return self._save(record)
 
-    def seal(self, paper_or_id, human):
-        """Promote a suggestion to authority through the human gate."""
+    def seal(self, paper_or_id, human, *, expected_revision):
+        """Seal only the exact revision explicitly reviewed by a human."""
         if not human:
             raise ValueError("sealing requires a named human — the gate")
         if isinstance(paper_or_id, str):
@@ -623,8 +635,18 @@ class Registry:
             if look["status"] == "miss":
                 raise KeyError("paper is not in the registry; judge it first")
             record = look["record"]
+            current_digest = abstract_sha256(paper_or_id.get("abstract"))
+            if not current_digest or current_digest != record.get("abstract_sha256"):
+                raise ValueError("current abstract does not match the judgment")
+            if (paper_or_id.get("title") or "") != (record.get("title") or ""):
+                raise ValueError("current title does not match the judgment")
+        if self.questions is not None and staleness(record, self.questions)["stale"]:
+            raise ValueError("judgment uses a stale question map")
+        if expected_revision != review_revision(record):
+            raise ValueError("judgment revision does not match human approval")
         record = copy.deepcopy(record)
         record.pop("authority", None)
+        record.pop("review_revision", None)
         record["sealed"] = True
         record["sealed_by"] = human
         record["status"] = SEALED_STATUS
