@@ -29,7 +29,7 @@ interfaces verified in `github-repos-pipeline-inventory-dec10.md`:
 Rules baked in (from the inventory + 3Pass philosophy):
   - Decisions API outputs enter the corpus as SUGGESTIONS with confidence,
     never as sealed judgments. Sealing needs an explicit human gate:
-    `--seal --human "<name>"`, and the sealer's name is recorded.
+    `--seal --human "<name>" --reviewed-revision <id>`, and the sealer's name is recorded.
   - Method/population are judged on the ABSTRACT ONLY. The metadata pilot
     showed metadata helps the gap questions but hurts classification
     (method `other` 11 -> 13, broke two v4 agreements).
@@ -49,7 +49,7 @@ Usage:
   python3 orchestrate_token_efficient_pipeline.py --papers-json slice-100.json \\
       --out-dir ./pipeline-out --run --limit 5
   python3 orchestrate_token_efficient_pipeline.py --papers-json slice-100.json \\
-      --out-dir ./pipeline-out --run --seal --human "Ashley Cribb"
+      --out-dir ./pipeline-out --run --seal --human "Reviewer" --reviewed-revision "$REVIEWED_REVISION"
 
 Repo locations are env vars (defaults under ~/github):
   GROBID_AGENT_REPO, THREEPASS_REPO, ARTIFACT_ID_REPO, S3A_REPO, PAPERLAB_REPO
@@ -257,6 +257,8 @@ def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
     ap.add_argument("--seal", action="store_true",
                     help="seal suggestions (requires --human; the human gate)")
     ap.add_argument("--human", default=None, help="name of the human sealing")
+    ap.add_argument("--reviewed-revision", action="append", default=[],
+                    help="approved review_revision from a suggestion; repeat per judgment")
     ap.add_argument("--token-budget", type=int, default=None,
                     help="run ceiling on input tokens, checked before each "
                          "judge call; a trip stops the run cleanly")
@@ -277,6 +279,12 @@ def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
         meta_fetcher = fetch_openalex_meta
     if args.seal and not args.human:
         ap.error("--seal requires --human \"<name>\" — the human gate seals, never the script")
+
+    if args.seal and not args.reviewed_revision:
+        ap.error("--seal requires at least one explicit --reviewed-revision")
+    if args.reviewed_revision and not args.seal:
+        ap.error("--reviewed-revision requires --seal")
+    approved_revisions = set(args.reviewed_revision)
 
     os.makedirs(args.out_dir, exist_ok=True)
     suggested_path = os.path.join(args.out_dir, "decisions-suggested.jsonl")
@@ -343,6 +351,7 @@ def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
     guard = BudgetGuard(run_ceiling=args.token_budget,
                         per_call_ceiling=args.per_call_token_ceiling)
     budget_stop = None
+    seal_candidates = {}
     for key in keys:
         p = dict(papers[key])
         p.setdefault("key", key)
@@ -364,11 +373,17 @@ def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
         existing = look["record"] if look["status"] == "hit" else None
         stale = look["stale"] or {"changed": [], "added": [], "removed": []}
         to_judge = sorted(set(stale["changed"]) | set(stale["added"]))
+        evidence_changed = look["abstract_changed"] or (existing is not None and (
+            (p.get("title") or "") != (existing.get("title") or "")
+            or (abstract and not existing.get("abstract_sha256"))
+        ))
         if existing is not None and not args.force and not to_judge \
-                and not stale["removed"] and not look["abstract_changed"]:
+                and not stale["removed"] and not evidence_changed:
             print(f"{key}: registry hit via {look['matched_by']} "
                   f"({'sealed, authority' if look['authority'] else 'suggestion, NOT authority'})"
                   " — skipped, zero judge calls")
+            if abstract:
+                seal_candidates[key] = existing["review_revision"]
             n_hits += 1
             n_skipped += 1
             continue
@@ -378,7 +393,7 @@ def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
             continue
         digest = sha256_text(abstract)
         if existing is not None and not args.force \
-                and not look["abstract_changed"]:
+                and not evidence_changed:
             # Stale hit: partial re-judge. Removed-only staleness needs
             # no judge call at all — register() drops them with a note.
             questions_to_judge = {q: QUESTIONS[q] for q in to_judge}
@@ -419,7 +434,8 @@ def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
                       "nothing judged past this point")
                 budget_stop = str(e)
                 break
-        answers = dict((existing or {}).get("answers") or {})
+        answers = ({} if evidence_changed or args.force else
+                   dict((existing or {}).get("answers") or {}))
         usage = (existing or {}).get("usage") or {}
         if questions_to_judge:
             try:
@@ -438,7 +454,11 @@ def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
             log_tokens(ledger_path, "judge-abstract-only", key,
                        usage.get("total_tokens", n_in), 0, est and not measured)
             guard.record(usage.get("total_tokens", n_in))
-            for qid, answer in (resp.get("answers") or {}).items():
+            judged_answers = resp.get("answers") or {}
+            if not questions_to_judge.keys() <= judged_answers.keys():
+                print(f"{key}: judge returned incomplete answers; judgment not updated")
+                continue
+            for qid, answer in judged_answers.items():
                 if qid in questions_to_judge:
                     answers[qid] = answer
             n_judged += 1
@@ -500,6 +520,8 @@ def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
             print(f"{key}: registry CONFLICT on register — {e}; skipped")
             n_conflicts += 1
             continue
+        if not budget_stop:
+            seal_candidates[key] = record["review_revision"]
         with open(suggested_path, "a") as f:
             f.write(json.dumps(record) + "\n")
         if escalate:
@@ -525,23 +547,31 @@ def main(argv=None, judge=None, judge_subset=None, meta_fetcher=None):
               "`python scripts/compile_s3a.py --round-trip` in 3Pass")
 
     # Sealing: human gate only, explicit, recorded. Promotes registry
-    # records to authority; decisions-sealed.jsonl is written fresh from
-    # the sealed records for this run's papers (no duplicate appends).
+    # only explicitly approved, current revisions to authority. The export
+    # is a fresh snapshot of this run, not the append-only registry history.
     n_sealed = 0
     if args.seal and not dry_run:
         sealed_path = os.path.join(args.out_dir, "decisions-sealed.jsonl")
         sealed_records = []
-        for key in keys:
+        exported_revisions = set()
+        for key, revision in seal_candidates.items():
+            if revision not in approved_revisions or revision in exported_revisions:
+                continue
             p = dict(papers[key])
             p.setdefault("key", key)
             try:
-                sealed_records.append(registry.seal(p, args.human))
-            except (KeyError, RegistryConflict) as e:
+                sealed_records.append(registry.seal(
+                    p, args.human, expected_revision=revision))
+                exported_revisions.add(revision)
+            except (KeyError, RegistryConflict, ValueError) as e:
                 print(f"{key}: seal skipped — {e}")
         with open(sealed_path, "w") as f:
             for record in sealed_records:
                 f.write(json.dumps(record) + "\n")
         n_sealed = len(sealed_records)
+        if approved_revisions - exported_revisions:
+            print(f"seal skipped {len(approved_revisions - exported_revisions)} "
+                  "approval(s): no matching current, processed judgment")
         print(f"sealed {n_sealed} registry records as {args.human} -> {sealed_path}")
 
     # Observability: median/mean/p90 from the ledger itself, so the
