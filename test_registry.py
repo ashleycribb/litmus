@@ -231,18 +231,20 @@ class TestTrustRule(unittest.TestCase):
     def test_sealing_promotes_to_authority(self):
         reg = Registry(questions=QUESTIONS)
         reg.register(PAPER, answers=dict(ANSWERS))
-        sealed = reg.seal(PAPER, "Test Human")
+        sealed = reg.seal(PAPER, "Test Human",
+                              expected_revision=reg.records[0]["review_revision"])
         self.assertTrue(sealed["authority"])
         self.assertTrue(sealed["sealed"])
         self.assertEqual(sealed["sealed_by"], "Test Human")
         self.assertTrue(reg.lookup(PAPER)["authority"])
         with self.assertRaises(ValueError):
-            reg.seal(PAPER, "")
+            reg.seal(PAPER, "", expected_revision="")
 
     def test_rejudging_sealed_record_demotes_it(self):
         reg = Registry(questions=QUESTIONS)
         reg.register(PAPER, answers=dict(ANSWERS))
-        reg.seal(PAPER, "Test Human")
+        reg.seal(PAPER, "Test Human",
+                              expected_revision=reg.records[0]["review_revision"])
         changed_map = copy.deepcopy(QUESTIONS)
         changed_map["about_topic"]["instructions"] = "Reworded question?"
         judge = StubJudge()
@@ -339,7 +341,8 @@ class TestQueryAndPersistence(unittest.TestCase):
             path = os.path.join(tmp, "registry.jsonl")
             reg = Registry(path, questions=QUESTIONS)
             reg.register(PAPER, answers=dict(ANSWERS))
-            reg.seal(PAPER, "Test Human")
+            reg.seal(PAPER, "Test Human",
+                              expected_revision=reg.records[0]["review_revision"])
             # Append-only: two snapshots on disk, one record on load.
             with open(path) as f:
                 self.assertEqual(len(f.readlines()), 2)
@@ -423,10 +426,12 @@ class TestOrchestratorIntegration(unittest.TestCase):
 
             # Sealing through the orchestrator promotes to authority,
             # still with zero judge calls.
+            approvals = [arg for r in Registry(os.path.join(out, "registry.jsonl")).records
+                         for arg in ("--reviewed-revision", r["review_revision"])]
             judge3 = StubJudge()
             third = orch.main(
                 ["--papers-json", papers, "--out-dir", out, "--run",
-                 "--seal", "--human", "Test Human"],
+                 "--seal", "--human", "Test Human"] + approvals,
                 judge=judge3.orchestrator_judge,
                 judge_subset=judge3.orchestrator_subset,
                 meta_fetcher=lambda doi, dry_run: None,
@@ -442,6 +447,102 @@ class TestOrchestratorIntegration(unittest.TestCase):
             for field in ("key", "title", "doi", "abstract_sha256",
                           "answers", "status"):
                 self.assertIn(field, sealed[0])
+
+
+    def test_seal_requires_an_explicit_revision(self):
+        import orchestrate_token_efficient_pipeline as orch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out")
+            with self.assertRaises(SystemExit):
+                orch.main(["--papers-json", self._papers_file(tmp),
+                           "--out-dir", out, "--run", "--seal",
+                           "--human", "Test Human"])
+            self.assertFalse(os.path.exists(out))
+
+    def test_old_approval_cannot_seal_changed_abstract(self):
+        from unittest.mock import patch
+        import orchestrate_token_efficient_pipeline as orch
+
+        for mode in ("budget", "failed judge", "same answers"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(orch, "repo_path", return_value=None), \
+                    patch.object(orch, "count_tokens", return_value=(100, True)):
+                path = os.path.join(tmp, "papers.json")
+                out = os.path.join(tmp, "out")
+                registry_path = os.path.join(out, "registry.jsonl")
+                paper = dict(PAPER)
+                judge = StubJudge()
+
+                def run(extra, callback):
+                    with open(path, "w") as f:
+                        json.dump({"synthetic": paper}, f)
+                    return orch.main(["--papers-json", path, "--out-dir", out,
+                                      "--run"] + extra, judge=callback,
+                                     judge_subset=judge.orchestrator_subset,
+                                     meta_fetcher=lambda doi, dry_run: None)
+
+                self.assertEqual(run([], judge.orchestrator_judge)["judged"], 1)
+                before = Registry(registry_path).records[0]
+                seal_args = ["--seal", "--human", "Test Human",
+                             "--reviewed-revision", before["review_revision"]]
+                paper["abstract"] = "Updated synthetic abstract, same DOI."
+                calls = []
+
+                def judge_after_change(text, questions):
+                    calls.append(True)
+                    if mode == "failed judge":
+                        raise RuntimeError("synthetic judge failure")
+                    return judge.orchestrator_judge(text, questions)
+
+                if mode == "budget":
+                    seal_args += ["--token-budget", "1"]
+                result = run(seal_args, judge_after_change)
+                self.assertEqual(len(calls), 0 if mode == "budget" else 1)
+                self.assertEqual(result["sealed"], 0)
+                with open(os.path.join(out, "decisions-sealed.jsonl")) as f:
+                    self.assertEqual(f.read(), "")
+                current = Registry(registry_path).records[0]
+                self.assertFalse(current["authority"])
+                self.assertEqual(current["answers"], before["answers"])
+                if mode == "same answers":
+                    self.assertNotEqual(current["review_revision"],
+                                        before["review_revision"])
+                    self.assertEqual(current["abstract_sha256"],
+                                     abstract_sha256(paper["abstract"]))
+                with open(registry_path) as f:
+                    first = json.loads(f.readline())
+                    self.assertEqual(first["abstract_sha256"],
+                                     before["abstract_sha256"])
+                    self.assertFalse(first["sealed"])
+
+    def test_registry_does_not_transfer_a_seal_to_changed_evidence(self):
+        reg = Registry(questions=QUESTIONS)
+        suggestion = reg.register(PAPER, answers=ANSWERS)
+        approved = suggestion["review_revision"]
+        reg.seal(PAPER, "Test Human", expected_revision=approved)
+        revised = {**PAPER, "abstract": "New synthetic evidence."}
+        with self.assertRaisesRegex(ValueError, "current abstract"):
+            reg.seal(revised, "Test Human", expected_revision=approved)
+        next_record = reg.register(revised, answers=ANSWERS)
+        self.assertFalse(next_record["authority"])
+        self.assertNotEqual(next_record["review_revision"], approved)
+        with self.assertRaisesRegex(ValueError, "revision"):
+            reg.seal(revised, "Test Human", expected_revision=approved)
+
+
+    def test_question_map_change_requires_new_review_even_if_answers_match(self):
+        reg = Registry(questions=QUESTIONS)
+        old = reg.register(PAPER, answers=ANSWERS)
+        reg.seal(PAPER, "Test Human", expected_revision=old["review_revision"])
+        new_questions = copy.deepcopy(QUESTIONS)
+        new_questions["method"]["instructions"] = "Use the primary method."
+        reg.questions = new_questions
+        with self.assertRaisesRegex(ValueError, "stale question map"):
+            reg.seal(PAPER, "Test Human", expected_revision=old["review_revision"])
+        updated = reg.register(PAPER, answers=ANSWERS)
+        self.assertFalse(updated["authority"])
+        self.assertNotEqual(updated["review_revision"], old["review_revision"])
 
 
 if __name__ == "__main__":

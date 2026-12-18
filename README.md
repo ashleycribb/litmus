@@ -44,7 +44,23 @@ Five stages, in order:
 5. **Register**: every judged paper enters the judged-paper registry
    (`registry.py`, `registry.jsonl` in the output dir) as a suggestion,
    and is appended to `decisions-suggested.jsonl` for compatibility.
-   Suggestions are never sealed; a human gate seals (`--seal --human`).
+   Suggestions become authoritative only when a reviewer approves their exact revision.
+
+### Review and seal
+
+1. Run the pipeline without `--seal`. Review the paper and its judgment in
+   `decisions-suggested.jsonl`, then copy its `review_revision` value.
+2. Rerun with the same inputs and output directory, adding
+   `--seal --human "Reviewer" --reviewed-revision <id>`. Repeat
+   `--reviewed-revision` for each approved judgment. Fresh cache hits
+   still cost zero judge calls. If reviewing already-cached records from
+   before revision IDs were introduced, `Registry(path).records` exposes
+   the IDs without re-judging.
+
+Only approved and current judgments reached in this run are written to
+`decisions-sealed.jsonl`. A changed abstract, question map, or judgment
+needs a fresh approval. A budget stop or judge failure cannot promote
+the older judgment. Earlier snapshots remain in `registry.jsonl`.
 
 Measured on a 5-paper smoke test (Dec 10, 2026): 9,356 input tokens total,
 0 output, 1 of 5 escalated. The metadata rung reproduced a full-text
